@@ -20,8 +20,15 @@ short solutions in HTM notation.
     optimizing pass then enumerates phase-1 lengths with a tightening
     best length, completing phase 2 by iterative deepening from its
     lower bound, and keeps the shortest solution found.
-  - Both the cube and its inverse are tried; the remaining search budget
-    is concentrated on the view whose quick solution is shorter.
+  - Phase 1 walks coordinates only (no cubie objects per node) and is
+    pruned by three paired tables, adding twist x flip to the usual
+    slice x twist and slice x flip; phase 2 orders its children from
+    preallocated scratch, again with no per-node allocation.
+  - Six views are tried: the cube in three axis frames (the two-phase
+    subgroup on the U/D, F/B and R/L axes), each direct and inverted.
+    After a cheap quick solution per view, the remaining budget is
+    shared round-robin over the views in quick-length order; a view
+    whose enumeration completes drops out and hands its slice forward.
   - Adjacent same-face turns are merged (including across an
     opposite-face neighbour) before a solution is returned.
 

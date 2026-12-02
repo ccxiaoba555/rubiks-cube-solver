@@ -181,7 +181,7 @@ function setPerm(p, r) {
 // ---------------------------------------------------------------------------
 // Move tables and pruning tables, built once.
 let twistMove, flipMove, sliceMove, cpMove, udEpMove, spMove;
-let pruneST, pruneSF, pruneSPC, pruneSPE;
+let pruneST, pruneSF, pruneTF, pruneSPC, pruneSPE;
 const P2MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16]; // U U2 U' R2 F2 D D2 D' L2 B2
 const IN_P2 = new Uint8Array(18);
 for (const m of P2MOVES) IN_P2[m] = 1;
@@ -256,6 +256,10 @@ function buildPrunes() {
     const slice = (s / 2048) | 0, flip = s % 2048;
     for (let m = 0; m < 18; m++) emit(sliceMove[slice * 18 + m] * 2048 + flipMove[flip * 18 + m]);
   });
+  pruneTF = buildPrune(2187 * 2048, (s, emit) => {
+    const twist = (s / 2048) | 0, flip = s % 2048;
+    for (let m = 0; m < 18; m++) emit(twistMove[twist * 18 + m] * 2048 + flipMove[flip * 18 + m]);
+  });
   pruneSPC = buildPrune(24 * 40320, (s, emit) => {
     const sp = (s / 40320) | 0, cp = s % 40320;
     for (const m of P2MOVES) emit(spMove[sp * 18 + m] * 40320 + cpMove[cp * 18 + m]);
@@ -275,7 +279,11 @@ export function initSolver() {
 }
 
 // ---------------------------------------------------------------------------
-// Search.
+// Search. Phase 1 walks coordinates only (twist, flip, slice): no cubie
+// objects are built per node, which keeps the node rate high. At a G1 leaf
+// the cubie is rebuilt from the move list (at most ~14 composes) to read
+// off the phase-2 coordinates. Phase 2 is a coordinate IDA* whose child
+// ordering uses preallocated scratch, again with no per-node allocation.
 const BUDGET_OUT = Symbol('budget');
 const OPPOSITE = [3, 4, 5, 0, 1, 2]; // face -> opposite face
 
@@ -305,82 +313,109 @@ function simplify(moves) {
 }
 
 // Phase 2 IDA* at one exact depth; children are tried in order of their
-// heuristic value so solutions surface early. Returns true on success with
-// the moves appended to moves2.
-function phase2Exact(cp, ep, sp, depth, lastFace, moves2, ctx) {
+// heuristic value so solutions surface early. Scratch arrays are indexed
+// by recursion depth so nothing is allocated per node.
+const P2H = [], P2M = [], P2CP = [], P2EP = [], P2SP = [], P2F = [];
+for (let i = 0; i < 40; i++) {
+  P2H.push(new Int32Array(10)); P2M.push(new Int32Array(10));
+  P2CP.push(new Int32Array(10)); P2EP.push(new Int32Array(10));
+  P2SP.push(new Int32Array(10)); P2F.push(new Int32Array(10));
+}
+function phase2Exact(cp, ep, sp, depth, lastFace, moves2, ctx, lvl) {
   if (depth === 0) return cp === 0 && ep === 0 && sp === 0;
   if (--ctx.nodes < 0) throw BUDGET_OUT;
-  const cand = [];
-  for (const m of P2MOVES) {
+  const hs = P2H[lvl], ms = P2M[lvl], cps = P2CP[lvl], eps = P2EP[lvl], sps = P2SP[lvl], fs = P2F[lvl];
+  let n = 0;
+  for (let k = 0; k < P2MOVES.length; k++) {
+    const m = P2MOVES[k];
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     const ncp = cpMove[cp * 18 + m], nep = udEpMove[ep * 18 + m], nsp = spMove[sp * 18 + m];
     const h = Math.max(pruneSPC[nsp * 40320 + ncp], pruneSPE[nsp * 40320 + nep]);
-    if (h <= depth - 1) cand.push([h, m, ncp, nep, nsp, face]);
+    if (h > depth - 1) continue;
+    // insertion into the small sorted candidate list
+    let j = n++;
+    while (j > 0 && hs[j - 1] > h) { hs[j] = hs[j - 1]; ms[j] = ms[j - 1]; cps[j] = cps[j - 1]; eps[j] = eps[j - 1]; sps[j] = sps[j - 1]; fs[j] = fs[j - 1]; j--; }
+    hs[j] = h; ms[j] = m; cps[j] = ncp; eps[j] = nep; sps[j] = nsp; fs[j] = face;
   }
-  cand.sort((a, b) => a[0] - b[0]);
-  for (const [, m, ncp, nep, nsp, face] of cand) {
-    moves2.push(m);
-    if (phase2Exact(ncp, nep, nsp, depth - 1, face, moves2, ctx)) return true;
+  for (let j = 0; j < n; j++) {
+    moves2.push(ms[j]);
+    if (phase2Exact(cps[j], eps[j], sps[j], depth - 1, fs[j], moves2, ctx, lvl + 1)) return true;
     moves2.pop();
   }
   return false;
 }
 
-// Complete a G1 cubie within `room` further moves, shortest completion
-// first. Returns the phase-2 move list or null.
-function completePhase2(c, moves1, room, ctx) {
+// Phase-2 coordinates of the cubie reached by applying moves1 to cubie.
+function phase2Coords(cubie, moves1) {
+  let c = cubie;
+  for (let i = 0; i < moves1.length; i++) c = compose(c, MOVES[moves1[i]]);
   const cp = permRank(c.cp);
   const ep = permRank(c.ep.slice(0, 8));
   const sp = permRank(c.ep.slice(8).map((x) => x - 8));
-  const lb = Math.max(pruneSPC[sp * 40320 + cp], pruneSPE[sp * 40320 + ep]);
+  return [cp, ep, sp, Math.max(pruneSPC[sp * 40320 + cp], pruneSPE[sp * 40320 + ep])];
+}
+
+// Complete a G1 leaf within `room` further moves, shortest completion
+// first. Returns the phase-2 move list or null.
+function completePhase2(cubie, moves1, room, ctx) {
+  const [cp, ep, sp, lb] = phase2Coords(cubie, moves1);
   const lastFace = moves1.length ? (moves1[moves1.length - 1] / 3) | 0 : -1;
   for (let d2 = lb; d2 <= room; d2++) {
     const moves2 = [];
-    if (phase2Exact(cp, ep, sp, d2, lastFace, moves2, ctx)) return moves2;
+    if (phase2Exact(cp, ep, sp, d2, lastFace, moves2, ctx, 0)) return moves2;
   }
   return null;
 }
 
-// Phase 1 DFS over sequences of exactly `depth` moves ending in G1.
-// onLeaf(cubie, moves1) fires at each G1 leaf; returning true stops the
-// walk. A decomposition whose last phase-1 move is itself a phase-2 move
-// is skipped: it is also reachable with a one-shorter phase 1.
-function phase1Walk(cubie, twist, flip, slice, depth, moves1, ctx, onLeaf) {
+// Phase 1 DFS over sequences of exactly `depth` moves ending in G1,
+// coordinates only. onLeaf(moves1) fires at each G1 leaf; returning true
+// stops the walk. A decomposition whose last phase-1 move is itself a
+// phase-2 move is skipped: it is also reachable with a one-shorter
+// phase 1.
+function phase1Walk(twist, flip, slice, depth, moves1, ctx, onLeaf) {
   if (depth === 0) {
     if (twist === 0 && flip === 0 && slice === 0) {
       if (moves1.length && IN_P2[moves1[moves1.length - 1]]) return false;
-      return onLeaf(cubie, moves1);
+      return onLeaf(moves1);
     }
     return false;
   }
   if (--ctx.nodes < 0) throw BUDGET_OUT;
-  const h = Math.max(pruneST[slice * 2187 + twist], pruneSF[slice * 2048 + flip]);
+  const h = Math.max(pruneST[slice * 2187 + twist], pruneSF[slice * 2048 + flip], pruneTF[twist * 2048 + flip]);
   if (h > depth) return false;
   const n = moves1.length;
   const lastFace = n ? (moves1[n - 1] / 3) | 0 : -1;
   const prevFace = n > 1 ? (moves1[n - 2] / 3) | 0 : -1;
+  const tB = twist * 18, fB = flip * 18, sB = slice * 18;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     if (face === prevFace && lastFace === OPPOSITE[face]) continue; // A B A on one axis
     moves1.push(m);
-    const stop = phase1Walk(compose(cubie, MOVES[m]), twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth - 1, moves1, ctx, onLeaf);
+    const stop = phase1Walk(twistMove[tB + m], flipMove[fB + m], sliceMove[sB + m], depth - 1, moves1, ctx, onLeaf);
     moves1.pop();
     if (stop) return true;
   }
   return false;
 }
 
+function startCoords(cubie) {
+  return [twistCoord(cubie.co), flipCoord(cubie.eo), sliceCoord(cubie.ep)];
+}
+function lb1Of(twist, flip, slice) {
+  return Math.max(pruneST[slice * 2187 + twist], pruneSF[slice * 2048 + flip], pruneTF[twist * 2048 + flip]);
+}
+
 // One attempt at a solution of at most `limit` moves; returns the move list
 // or null. Throws BUDGET_OUT (caught by caller) when the node budget ends.
 function attempt(cubie, limit, ctx) {
-  const twist = twistCoord(cubie.co), flip = flipCoord(cubie.eo), slice = sliceCoord(cubie.ep);
-  const lb1 = Math.max(pruneST[slice * 2187 + twist], pruneSF[slice * 2048 + flip]);
+  const [twist, flip, slice] = startCoords(cubie);
+  const lb1 = lb1Of(twist, flip, slice);
   let found = null;
   for (let d1 = lb1; d1 <= limit && !found; d1++) {
-    phase1Walk(cubie, twist, flip, slice, d1, [], ctx, (c, moves1) => {
-      const rest = completePhase2(c, moves1, limit - moves1.length, ctx);
+    phase1Walk(twist, flip, slice, d1, [], ctx, (moves1) => {
+      const rest = completePhase2(cubie, moves1, limit - moves1.length, ctx);
       if (rest) { found = moves1.concat(rest); return true; }
       return false;
     });
@@ -400,28 +435,26 @@ function quickSolve(cubie, ctx) {
   return null;
 }
 
-// Optimizing pass, baseline-style: one enumeration over phase-1 lengths
-// with a tightening best length; phase 2 is only attempted when its lower
-// bound can still beat the incumbent. d1 is capped: competitive two-phase
-// solutions for these scrambles essentially never need a longer phase 1,
-// and the enumeration cost explodes past it. Returns the improved best
-// (or the incumbent when the budget ends first).
+// Optimizing pass: one enumeration over phase-1 lengths with a tightening
+// best length; phase 2 is only attempted when its lower bound can still
+// beat the incumbent. d1 is capped: competitive two-phase solutions for
+// these scrambles essentially never need a longer phase 1, and the
+// enumeration cost explodes past it. Returns the improved best (or the
+// incumbent when the budget ends first).
 function optimize(cubie, ctx, best) {
-  const twist = twistCoord(cubie.co), flip = flipCoord(cubie.eo), slice = sliceCoord(cubie.ep);
-  const lb1 = Math.max(pruneST[slice * 2187 + twist], pruneSF[slice * 2048 + flip]);
+  const [twist, flip, slice] = startCoords(cubie);
+  const lb1 = lb1Of(twist, flip, slice);
   const state = { best, bestLen: best.length };
+  let exhausted = false;
   try {
     for (let d1 = lb1; d1 < state.bestLen && d1 <= 14; d1++) {
-      phase1Walk(cubie, twist, flip, slice, d1, [], ctx, (c, moves1) => {
-        const cp = permRank(c.cp);
-        const ep = permRank(c.ep.slice(0, 8));
-        const sp = permRank(c.ep.slice(8).map((x) => x - 8));
-        const lb2 = Math.max(pruneSPC[sp * 40320 + cp], pruneSPE[sp * 40320 + ep]);
+      phase1Walk(twist, flip, slice, d1, [], ctx, (moves1) => {
+        const [cp, ep, sp, lb2] = phase2Coords(cubie, moves1);
         if (moves1.length + lb2 >= state.bestLen) return false;
         const lastFace = moves1.length ? (moves1[moves1.length - 1] / 3) | 0 : -1;
         for (let d2 = lb2; moves1.length + d2 < state.bestLen; d2++) {
           const moves2 = [];
-          if (phase2Exact(cp, ep, sp, d2, lastFace, moves2, ctx)) {
+          if (phase2Exact(cp, ep, sp, d2, lastFace, moves2, ctx, 0)) {
             const sol = simplify(moves1.concat(moves2));
             if (sol.length < state.bestLen) { state.best = sol; state.bestLen = sol.length; }
             break;
@@ -430,53 +463,107 @@ function optimize(cubie, ctx, best) {
         return false;
       });
     }
-  } catch (e) { if (e !== BUDGET_OUT) throw e; }
-  return state.best;
+  } catch (e) { if (e !== BUDGET_OUT) throw e; exhausted = true; }
+  return [state.best, !exhausted];
 }
 
 function solveView(cubie, budget) {
   const ctx = { nodes: budget };
   const best = quickSolve(cubie, ctx);
   if (!best) return null;
-  return optimize(cubie, ctx, best);
+  return optimize(cubie, ctx, best)[0];
 }
 
-// Solve one cubie within a total node budget. Both views (the cube and
-// its inverse) first get a cheap quick solution; the remaining budget is
-// then concentrated on optimizing the view whose quick solution is
-// shorter, where extra nodes pay off most. Returns a move list.
-export function solveCube(cubie, nodeBudget = 4_000_000) {
+// Whole-cube rotation views. A rotated view renames the colours by the
+// rotation (so the centres come out standard) and permutes the facelets;
+// a solution found in the rotated frame maps back by renaming each move's
+// face through the inverse rotation, powers unchanged. Both rotations
+// were derived from the facelet geometry and verified end to end against
+// the kit's subject cube.
+const ROTATIONS = [
+  {
+    // Pitch about the R-L axis: U->F->D->B. Phase 2 then works on the
+    // F/B axis instead of U/D.
+    perm: [18, 19, 20, 21, 22, 23, 24, 25, 26, 15, 12, 9, 16, 13, 10, 17, 14, 11, 27, 28, 29, 30, 31, 32, 33, 34, 35, 53, 52, 51, 50, 49, 48, 47, 46, 45, 38, 41, 44, 37, 40, 43, 36, 39, 42, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    rename: [2, 1, 3, 5, 4, 0], // face idx -> rotated-frame face idx
+    moveFace: [5, 1, 0, 2, 4, 3], // rotated-frame face idx -> original face idx
+  },
+  {
+    // Roll about the F-B axis: U->R->D->L. Phase 2 works on the R/L axis.
+    perm: [11, 14, 17, 10, 13, 16, 9, 12, 15, 29, 32, 35, 28, 31, 34, 27, 30, 33, 20, 23, 26, 19, 22, 25, 18, 21, 24, 38, 41, 44, 37, 40, 43, 36, 39, 42, 2, 5, 8, 1, 4, 7, 0, 3, 6, 51, 48, 45, 52, 49, 46, 53, 50, 47],
+    rename: [1, 3, 2, 4, 0, 5],
+    moveFace: [4, 0, 2, 1, 3, 5],
+  },
+];
+const FACE_LETTERS = 'URFDLB';
+
+function rotateFacelets(s, rot) {
+  const renamed = new Array(54);
+  for (let j = 0; j < 54; j++) renamed[j] = FACE_LETTERS[rot.rename[FACE_LETTERS.indexOf(s[j])]];
+  const out = new Array(54);
+  for (let j = 0; j < 54; j++) out[rot.perm[j]] = renamed[j];
+  return out.join('');
+}
+
+// Solve one cube (given as a facelet string) within a total node budget.
+// Six views: the cube in three axis frames (identity plus the two
+// rotations), each direct and inverted. Every view first gets a cheap
+// quick solution; the remaining budget is then spent optimizing the
+// views in order of their quick length, shortest first, where extra
+// nodes pay off most. Returns a move list in the original frame.
+export function solveCube(facelets, nodeBudget = 4_000_000) {
   initSolver();
-  if (isSolved(cubie)) return [];
-  const inv = invertCube(cubie);
-  const quickBudget = Math.min(500_000, Math.max(100_000, (nodeBudget / 8) | 0));
-  const ctxA = { nodes: quickBudget };
-  const ctxB = { nodes: quickBudget };
-  const quickA = quickSolve(cubie, ctxA);
-  const quickB = quickSolve(inv, ctxB);
-  let spent = (quickBudget - ctxA.nodes) + (quickBudget - ctxB.nodes);
-  if (!quickA && !quickB) {
+  const direct = fromFacelets(facelets);
+  if (direct === null) return null;
+  if (isSolved(direct)) return [];
+  const frames = [{ c: direct, back: (m) => m }];
+  for (const rot of ROTATIONS) {
+    const rc = fromFacelets(rotateFacelets(facelets, rot));
+    if (rc) frames.push({ c: rc, back: (m) => simplify(m.map((x) => rot.moveFace[(x / 3) | 0] * 3 + (x % 3))) });
+  }
+  const views = [];
+  for (const f of frames) {
+    views.push({ c: f.c, back: f.back });
+    views.push({ c: invertCube(f.c), back: (m) => f.back(simplify(invertMoves(m))) });
+  }
+  const quickBudget = Math.min(200_000, Math.max(50_000, (nodeBudget / 20) | 0));
+  let spent = 0;
+  const quicks = views.map((v) => {
+    const ctx = { nodes: quickBudget };
+    const q = quickSolve(v.c, ctx);
+    spent += quickBudget - ctx.nodes;
+    return q;
+  });
+  const order = views.map((_, i) => i).filter((i) => quicks[i])
+    .sort((a, b) => quicks[a].length - quicks[b].length);
+  if (order.length === 0) {
     // Should not happen (a 32-cap attempt is cheap), but fall back to a
     // full-budget single-view solve rather than returning nothing.
-    return solveView(cubie, Math.max(0, nodeBudget - spent));
+    return solveView(direct, Math.max(0, nodeBudget - spent));
   }
-  const aWins = quickA && (!quickB || quickA.length <= quickB.length);
-  const winCubie = aWins ? cubie : inv;
-  const winQuick = aWins ? quickA : quickB;
-  const rest = { nodes: Math.max(0, nodeBudget - spent) };
-  const winBest = optimize(winCubie, rest, winQuick);
-  spent = nodeBudget - rest.nodes;
-  let best = aWins ? winBest : simplify(invertMoves(winBest));
-  // If the winner's enumeration finished with budget to spare, give the
-  // other view the same treatment.
-  if (rest.nodes > 0) {
-    const loseCubie = aWins ? inv : cubie;
-    const loseQuick = aWins ? quickB : quickA;
-    if (loseQuick) {
-      const loseBest = optimize(loseCubie, rest, loseQuick);
-      const mapped = aWins ? simplify(invertMoves(loseBest)) : loseBest;
-      if (mapped.length < best.length) best = mapped;
+  // Round-robin over the views: each pass hands every unfinished view a
+  // fair slice of what is left; a view whose enumeration completes (it
+  // proved its incumbent optimal within the two-phase family) drops out,
+  // and unused slices roll forward.
+  let left = Math.max(0, nodeBudget - spent);
+  let best = null;
+  const incumbent = quicks.slice();
+  let open = order.slice();
+  while (left > 0 && open.length > 0) {
+    const stillOpen = [];
+    for (let k = 0; k < open.length; k++) {
+      const i = open[k];
+      const slice = Math.ceil(left / (open.length - k));
+      const ctx = { nodes: slice };
+      const [improved, completed] = optimize(views[i].c, ctx, incumbent[i]);
+      left -= slice - ctx.nodes;
+      incumbent[i] = improved;
+      const mapped = views[i].back(improved);
+      if (!best || mapped.length < best.length) best = mapped;
+      if (!completed) stillOpen.push(i);
+      if (left <= 0) break;
     }
+    open = stillOpen;
   }
   return best;
 }
